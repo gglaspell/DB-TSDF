@@ -14,13 +14,11 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
-find_package(message_filters REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
-find_package(pcl_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common filters)
 find_package(Boost REQUIRED COMPONENTS thread chrono)
@@ -42,7 +40,7 @@ add_executable(db_tsdf_node  src/db_tsdf_node.cpp)
 
 if(COMMAND ament_target_dependencies)
   ament_target_dependencies(db_tsdf_node
-    rclcpp tf2 tf2_ros tf2_geometry_msgs sensor_msgs geometry_msgs pcl_ros pcl_conversions std_srvs Boost)
+    rclcpp tf2 tf2_ros tf2_geometry_msgs sensor_msgs geometry_msgs pcl_conversions std_srvs Boost)
 else()
   target_link_libraries(db_tsdf_node
     rclcpp::rclcpp tf2_ros::tf2_ros pcl_conversions::pcl_conversions
@@ -51,7 +49,8 @@ endif()
 
 target_link_libraries(db_tsdf_node
   ${PCL_LIBRARIES}
-  ${Boost_LIBRARIES}
+  Boost::thread
+  Boost::chrono
   OpenMP::OpenMP_CXX
   VTK::CommonCore
   VTK::CommonDataModel
