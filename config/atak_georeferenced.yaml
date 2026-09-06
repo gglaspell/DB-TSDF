@@ -15,6 +15,7 @@ db_tsdf_node:
     in_gps_topic: '/gps/fix'     # incoming ATAK/TAK bridge or GNSS receiver fix
     out_gps_topic: '/current_gps_fix'  # retained valid-fix handoff to the bridge
 
+    atak_georef_mode: required
     geo_origin_configured: false
     geo_origin_latitude: 0.0
     geo_origin_longitude: 0.0

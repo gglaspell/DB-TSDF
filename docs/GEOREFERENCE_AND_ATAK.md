@@ -68,13 +68,21 @@ substitute a UTM frame for `earth` without preserving its zone and hemisphere.
 
 ## Exports
 
-`/save_grid_atak_zip` refuses to run without an explicit datum. It creates an
+With an explicit map datum, `/save_grid_atak_zip` creates an
 OBJ/MTL plus `atak_mesh.origin.json`, whose schema is `db-tsdf-georef/v1`. The
 sidecar states WGS-84 ENU, frame IDs, datum, altitude reference, yaw convention,
 and the latest valid GNSS fix with its covariance. It is a bridge input contract; an OBJ plus a
 private JSON sidecar is not by itself proof that a particular ATAK client will
 import it as a native overlay.
 
+The service returns a queued job ID and a unique directory under
+`output_directory`. Poll `export_status` for completion before transferring
+the archive. Its `run.json` records the map snapshot, configuration and file
+checksums; the datum remains immutable while the latest valid fix can change.
+
 `/get_geo_origin` returns the same JSON contract. Validate a deployment by
 placing a known object at a surveyed location, exporting it, and checking both
 its ATAK placement and the corresponding ROS `map` coordinates.
+
+For UTM sidecars, live heading inputs and shared catalog publication, see the
+[ATAK survey export guide](../README.md#atak-export-and-georeferencing).
