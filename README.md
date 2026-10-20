@@ -136,7 +136,7 @@ The system is highly configurable via YAML parameters. (e.g., `config/college.ya
 
 ## 5. Output Data and Services
 
-The node provides four `std_srvs/srv/Trigger` services to export the reconstructed map. Each one runs in the background and writes its output relative to the directory the node was launched from:
+The node provides five `std_srvs/srv/Trigger` services to export the reconstructed map. Each one runs in the background and writes its output relative to the directory the node was launched from:
 
 | Service | Output | Description |
 | :--- | :--- | :--- |
@@ -144,13 +144,37 @@ The node provides four `std_srvs/srv/Trigger` services to export the reconstruct
 | `/save_grid_ply` | `grid_data.ply` | Occupied-voxel point cloud (PLY) |
 | `/save_grid_csv` | `grid_data_csv/` | Per-cell voxel data (CSV + PLY), one file pair per allocated subgrid cell |
 | `/save_grid_mesh` | `mesh.stl` | Surface mesh extracted with Marching Cubes |
+| `/save_grid_atak_zip` | `atak_mesh.zip` | Colored OBJ/MTL for ATAK, plus `.xyz`/`.prj` georeference sidecars when GNSS + heading are available (see below) |
 
 ```bash
 ros2 service call /save_grid_pcd  std_srvs/srv/Trigger "{}"
 ros2 service call /save_grid_ply  std_srvs/srv/Trigger "{}"
 ros2 service call /save_grid_csv  std_srvs/srv/Trigger "{}"
 ros2 service call /save_grid_mesh std_srvs/srv/Trigger "{}"
+ros2 service call /save_grid_atak_zip std_srvs/srv/Trigger "{}"
 ```
+
+### ATAK export and georeferencing
+
+`/save_grid_atak_zip` writes `atak_mesh.obj` and `atak_mesh.mtl`. If a georeference is available it also writes `atak_mesh.xyz` (`easting northing altitude`) and `atak_mesh.prj` (WKT1 for the WGS84 UTM zone), and zips everything into `atak_mesh.zip`. The same format was verified against ATAK. The service response states whether the zip is georeferenced.
+
+Georeference inputs (all optional):
+
+| Input | Default | Purpose |
+| :--- | :--- | :--- |
+| `in_navsat_topic` | `/ekf/llh_position` | `sensor_msgs/NavSatFix`, position of the GNSS/IMU body frame |
+| `in_heading_topic` | `/ekf/dual_antenna_heading` | `geometry_msgs/PoseWithCovarianceStamped`, yaw only |
+| TF `odom` -> body frame | `imu_link` (or the message `frame_id`) | Links the GNSS pose to the map frame |
+| `datum_*` parameters | disabled | Manual fallback when no GNSS is available (e.g. bag playback) |
+
+`atak_georef_mode` selects the behavior: `auto` (default) falls back to OBJ/MTL only when data is missing, `off` never georeferences, and `required` makes the service fail instead of writing an un-georeferenced zip.
+
+Notes:
+- The heading is read as ENU or NED according to the driver's `use_enu_frame` parameter (queried from `driver_node_name`). If it cannot be read, `heading_frame_convention` is used (default `ENU`).
+- The mesh is rotated into UTM grid axes (true heading corrected by meridian convergence) and recentred on its centroid; the `.xyz` anchor is that centroid in UTM.
+- Altitude is taken as the NavSatFix altitude (assumed WGS84 ellipsoid height); no geoid correction is applied.
+- Known limitation: the GNSS reference point is assumed to coincide with its TF frame (no lever-arm correction). See the `TODO(lever-arm)` comment in `navSatCallback()`.
+- Requires the `zip` command-line tool.
 
  
 

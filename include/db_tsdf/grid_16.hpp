@@ -87,6 +87,17 @@ inline std::array<float,3> grid16_apply_colormap(const std::string& scheme, floa
     return grid16_colormap_grayscale(t);
 }
 
+// Optional georeferencing transform applied to the OBJ vertices at export.
+// When enabled, vertices are rotated about +Z by yaw_rad (odom -> UTM grid axes,
+// so +X = grid east, +Y = grid north) and then re-centred on the vertex
+// centroid. The centroid (expressed in the rotated frame) is returned by
+// exportMeshOBJ() so the caller can add it to the .xyz anchor.
+struct ObjGeoTransform
+{
+    bool   enabled{false};
+    double yaw_rad{0.0};
+};
+
 class GRID16
 {
 public:
@@ -593,11 +604,14 @@ public:
         }
     }
 
-    void exportMeshOBJ(const std::string& basename,
+    // Returns the local-origin offset (rotated frame, metres) that was subtracted
+    // from the vertices: {0,0,0} when xf.enabled == false (vertices unchanged).
+    std::array<double,3> exportMeshOBJ(const std::string& basename,
                        float iso_level,
                        int occ_min_hits,
                        const std::string& color_scheme,
-                       int color_bins)
+                       int color_bins,
+                       const ObjGeoTransform& xf = ObjGeoTransform{})
     {
         vtkSmartPointer<vtkPolyData> mesh = buildSurfaceMesh(iso_level, occ_min_hits);
         vtkPoints* points = mesh->GetPoints();
@@ -692,10 +706,35 @@ public:
         obj << "mtllib " << mtlBaseName << "\n\n";
         obj << std::fixed << std::setprecision(6);
 
+        // Optional georeferencing: rotate odom -> grid axes, recentre on centroid.
+        const double cy = std::cos(xf.yaw_rad);
+        const double sy = std::sin(xf.yaw_rad);
+        std::array<double,3> centroid{0.0, 0.0, 0.0};
+        if (xf.enabled) {
+            for (vtkIdType p = 0; p < nPts; ++p) {
+                double pt[3];
+                points->GetPoint(p, pt);
+                centroid[0] += cy * pt[0] - sy * pt[1];
+                centroid[1] += sy * pt[0] + cy * pt[1];
+                centroid[2] += pt[2];
+            }
+            const double inv = 1.0 / static_cast<double>(nPts);
+            centroid[0] *= inv;
+            centroid[1] *= inv;
+            centroid[2] *= inv;
+        }
+
         for (vtkIdType p = 0; p < nPts; ++p) {
             double pt[3];
             points->GetPoint(p, pt);
-            obj << "v " << pt[0] << " " << pt[1] << " " << pt[2] << "\n";
+            if (xf.enabled) {
+                const double x = cy * pt[0] - sy * pt[1] - centroid[0];
+                const double y = sy * pt[0] + cy * pt[1] - centroid[1];
+                const double z = pt[2] - centroid[2];
+                obj << "v " << x << " " << y << " " << z << "\n";
+            } else {
+                obj << "v " << pt[0] << " " << pt[1] << " " << pt[2] << "\n";
+            }
         }
         obj << "\n";
 
@@ -716,6 +755,8 @@ public:
         std::cout << "[GRID16] OBJ export finished: " << objFilename
                   << " and " << mtlFilename
                   << " (" << faces.size() << " faces)\n";
+
+        return centroid;
     }
 
 protected:

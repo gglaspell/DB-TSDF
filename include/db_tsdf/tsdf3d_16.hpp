@@ -2,6 +2,7 @@
 #define __TSDF3D_16_HPP__
 
 #include <algorithm>  
+#include <array>
 #include <bitset>
 #include <db_tsdf/trilinear_params.hpp>
 #include <db_tsdf/grid_16.hpp>
@@ -106,12 +107,15 @@ void exportMesh(const std::string& filename, float iso_level)
 // triangle by a discrete Z-bin lookup table (centroid-Z based).
 // basename should be given WITHOUT extension, e.g. "atak_mesh" ->
 // produces "atak_mesh.obj" and "atak_mesh.mtl".
-void exportMeshOBJ(const std::string& basename,
+// If xf.enabled, vertices are rotated (odom -> UTM grid axes) and re-centred
+// on their centroid; the centroid offset is returned (see ObjGeoTransform).
+std::array<double,3> exportMeshOBJ(const std::string& basename,
                    float iso_level,
                    const std::string& color_scheme,
-                   int color_bins)
+                   int color_bins,
+                   const ObjGeoTransform& xf = ObjGeoTransform{})
 {
-    m_grid.exportMeshOBJ(basename, iso_level, m_occMinHits, color_scheme, color_bins);
+    return m_grid.exportMeshOBJ(basename, iso_level, m_occMinHits, color_scheme, color_bins, xf);
 }
 
 virtual inline bool isIntoGrid(const float &x, const float &y, const float &z)

@@ -45,6 +45,7 @@ ament_target_dependencies(db_tsdf_node
   tf2            tf2_ros
   tf2_geometry_msgs
   sensor_msgs
+  geometry_msgs
   pcl_ros        pcl_conversions
   std_srvs
   Boost

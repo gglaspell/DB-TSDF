@@ -6,10 +6,14 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <iomanip>
 #include <memory>
 #include <mutex>
@@ -19,9 +23,13 @@
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
+#include "rclcpp/parameter_client.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
+#include "sensor_msgs/msg/nav_sat_fix.hpp"
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+#include <Eigen/Geometry>
 
 // TF2
 #include "tf2_ros/transform_listener.h"
@@ -35,6 +43,7 @@
 // DB-TSDF
 #include <db_tsdf/tsdf3d_16.hpp>
 #include <db_tsdf/grid_16.hpp>
+#include <db_tsdf/geo_utils.hpp>
 
 class TSDFNode : public rclcpp::Node
 {
@@ -71,6 +80,34 @@ public:
         m_colorScheme       = this->declare_parameter<std::string>("color_scheme", "grayscale");
         m_colorBins         = this->declare_parameter<int>("color_bins", 32);
 
+        // ATAK georeferencing (NavSatFix + dual-antenna heading -> .prj/.xyz sidecars)
+        m_geoMode           = normalizeGeorefMode(this->declare_parameter<std::string>("atak_georef_mode", "auto"));
+        m_inNavSatTopic     = this->declare_parameter<std::string>("in_navsat_topic", "/ekf/llh_position");
+        m_inHeadingTopic    = this->declare_parameter<std::string>("in_heading_topic", "/ekf/dual_antenna_heading");
+        m_gnssBodyFrameId   = this->declare_parameter<std::string>("gnss_body_frame_id", "");
+        m_driverNodeName    = this->declare_parameter<std::string>("driver_node_name", "/microstrain_inertial_driver");
+        m_geoMaxPosStd      = this->declare_parameter<double>("geo_max_pos_std_m", 3.0);
+        m_geoMaxHeadingStd  = this->declare_parameter<double>("geo_max_heading_std_deg", 5.0);
+        m_geoMaxAge         = this->declare_parameter<double>("geo_max_age_s", 0.0);
+        m_geoSamplePeriod   = this->declare_parameter<double>("geo_min_sample_period_s", 0.5);
+        m_geoAvgSamples     = std::max<int>(1, this->declare_parameter<int>("geo_avg_samples", 10));
+        m_datumEnabled      = this->declare_parameter<bool>("datum_enabled", false);
+        m_datumLat          = this->declare_parameter<double>("datum_lat", 0.0);
+        m_datumLon          = this->declare_parameter<double>("datum_lon", 0.0);
+        m_datumAlt          = this->declare_parameter<double>("datum_alt", 0.0);
+        m_datumYawDeg       = this->declare_parameter<double>("datum_yaw_deg", 0.0);
+
+        {
+            std::string conv = this->declare_parameter<std::string>("heading_frame_convention", "ENU");
+            std::transform(conv.begin(), conv.end(), conv.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (conv != "ENU" && conv != "NED") {
+                RCLCPP_WARN(this->get_logger(), "heading_frame_convention '%s' invalid (use ENU or NED). Using ENU.", conv.c_str());
+                conv = "ENU";
+            }
+            m_headingIsNed.store(conv == "NED");
+        }
+
         if (m_kernelSize % 2 == 0) {
             RCLCPP_WARN(this->get_logger(), "Kernel size must be odd! Forcing %d -> %d.", m_kernelSize, m_kernelSize + 1);
             m_kernelSize++;
@@ -103,6 +140,13 @@ public:
         RCLCPP_INFO(this->get_logger(), "  ATAK Export Params:");
         RCLCPP_INFO(this->get_logger(), "    Color Scheme:   %s", m_colorScheme.c_str());
         RCLCPP_INFO(this->get_logger(), "    Color Bins:     %d", m_colorBins);
+        RCLCPP_INFO(this->get_logger(), "    Georef Mode:    %s", m_geoMode.c_str());
+        if (m_geoMode != "off") {
+            RCLCPP_INFO(this->get_logger(), "    NavSatFix:      %s", m_inNavSatTopic.c_str());
+            RCLCPP_INFO(this->get_logger(), "    Heading:        %s (%s, until driver is queried)",
+                        m_inHeadingTopic.c_str(), m_headingIsNed.load() ? "NED" : "ENU");
+            RCLCPP_INFO(this->get_logger(), "    Manual datum:   %s", m_datumEnabled ? "enabled (fallback)" : "disabled");
+        }
 
         RCLCPP_INFO(this->get_logger(), "------------------------------------------------------");
 
@@ -145,6 +189,26 @@ public:
 
         save_service_atak_ = this->create_service<std_srvs::srv::Trigger>("/save_grid_atak_zip",
             std::bind(&TSDFNode::saveGridAtakZip, this, std::placeholders::_1, std::placeholders::_2));
+
+        // ATAK georeferencing inputs
+        if (m_geoMode != "off") {
+            m_navSub = this->create_subscription<sensor_msgs::msg::NavSatFix>(
+                m_inNavSatTopic, rclcpp::SensorDataQoS(),
+                std::bind(&TSDFNode::navSatCallback, this, std::placeholders::_1));
+
+            m_headingSub = this->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+                m_inHeadingTopic, rclcpp::SensorDataQoS(),
+                std::bind(&TSDFNode::headingCallback, this, std::placeholders::_1));
+
+            // Ask the MicroStrain driver whether it publishes ENU or NED (use_enu_frame).
+            // Async client + timer: never blocks the executor and retries until the driver is up.
+            m_paramClient = std::make_shared<rclcpp::AsyncParametersClient>(
+                this->get_node_base_interface(), this->get_node_topics_interface(),
+                this->get_node_graph_interface(), this->get_node_services_interface(),
+                m_driverNodeName);
+            m_driverQueryTimer = this->create_wall_timer(
+                std::chrono::seconds(2), std::bind(&TSDFNode::queryDriverFrameConvention, this));
+        }
 
         // TDF grid allocation
         m_grid3d.setup(m_tdfGridSizeX_low, m_tdfGridSizeX_high,
@@ -228,6 +292,71 @@ private:
     // TF management
     std::shared_ptr<tf2_ros::Buffer> m_tfBuffer;
     std::shared_ptr<tf2_ros::TransformListener> m_tfListener;
+
+    // ------------------------------------------------------------------
+    // ATAK georeferencing
+    // ------------------------------------------------------------------
+    // Samples are stored in the (static) odom frame, so they stay valid for as
+    // long as odom does not jump; export-time staleness is therefore optional.
+    struct FixSample {
+        double lat{0}, lon{0}, alt{0};   // WGS84 deg / deg / m (ellipsoid height assumed)
+        Eigen::Vector3d p_odom{0, 0, 0}; // GNSS body frame origin in odom [m]
+        rclcpp::Time rx;                 // node-clock receive time
+    };
+    struct HeadingSample {
+        double theta_true{0};            // yaw of odom +X from TRUE east, CCW [rad]
+        rclcpp::Time rx;
+    };
+    struct GeoAnchor {
+        bool        valid{false};
+        std::string source;              // "live" | "datum"
+        std::string reason;              // why not valid
+        int         zone{0};
+        bool        north{true};
+        double      originE{0}, originN{0}, originAlt{0};  // UTM position of the odom origin
+        double      yawGridRad{0};       // odom +X vs UTM grid east, CCW [rad]
+        double      convergenceDeg{0};
+        double      spreadM{0};          // max deviation of origin estimates [m]
+        int         nFix{0}, nHeading{0};
+    };
+
+    std::string m_geoMode{"auto"};       // auto | off | required
+    std::string m_inNavSatTopic, m_inHeadingTopic, m_gnssBodyFrameId, m_driverNodeName;
+    double m_geoMaxPosStd{3.0}, m_geoMaxHeadingStd{5.0}, m_geoMaxAge{0.0}, m_geoSamplePeriod{0.5};
+    int    m_geoAvgSamples{10};
+    bool   m_datumEnabled{false};
+    double m_datumLat{0}, m_datumLon{0}, m_datumAlt{0}, m_datumYawDeg{0};
+    std::atomic<bool> m_headingIsNed{false};
+
+    std::mutex m_geoMutex;
+    std::deque<FixSample> m_fixes;
+    std::deque<HeadingSample> m_headings;
+    rclcpp::Time m_lastFixAccepted{0, 0, RCL_ROS_TIME};
+    rclcpp::Time m_lastHeadingAccepted{0, 0, RCL_ROS_TIME};
+
+    rclcpp::Subscription<sensor_msgs::msg::NavSatFix>::SharedPtr m_navSub;
+    rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr m_headingSub;
+    std::shared_ptr<rclcpp::AsyncParametersClient> m_paramClient;
+    rclcpp::TimerBase::SharedPtr m_driverQueryTimer;
+    std::atomic<bool> m_driverQueryPending{false};
+    int m_driverQueryTries{0};
+
+    std::atomic<bool> m_atakExportBusy{false};
+
+    static std::string normalizeGeorefMode(std::string mode)
+    {
+        std::transform(mode.begin(), mode.end(), mode.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (mode == "auto" || mode == "off" || mode == "required") return mode;
+        return "auto";
+    }
+
+    void navSatCallback(sensor_msgs::msg::NavSatFix::ConstSharedPtr msg);
+    void headingCallback(geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg);
+    void queryDriverFrameConvention();
+    bool lookupBodyInOdom(const std::string& header_frame, const rclcpp::Time& stamp,
+                          Eigen::Vector3d& p, double& yaw, std::string& used_frame);
+    GeoAnchor resolveGeoAnchor();
 
     // Callbacks and helpers
     void pointcloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud);
@@ -457,7 +586,310 @@ void TSDFNode::saveGridMesh(const std::shared_ptr<std_srvs::srv::Trigger::Reques
     response->message = "Mesh export started in the background.";
 }
 
+// ---------------------------------------------------------------------------
+// ATAK georeferencing: input callbacks
+// ---------------------------------------------------------------------------
+
+// Resolves the pose of the GNSS/IMU body frame in odom at `stamp`.
+// Returns the body-frame origin (p) and the yaw of its +X axis projected on the odom XY plane.
+// In NED mode the MicroStrain driver appends "_ned" to its frame ids; the heading is converted
+// to a ROS-convention (ENU) yaw, so the un-suffixed frame is tried first.
+bool TSDFNode::lookupBodyInOdom(const std::string& header_frame, const rclcpp::Time& stamp,
+                                Eigen::Vector3d& p, double& yaw, std::string& used_frame)
+{
+    std::string frame = !m_gnssBodyFrameId.empty() ? m_gnssBodyFrameId : header_frame;
+    if (frame.empty()) frame = "imu_link";   // microstrain_inertial_driver default frame_id
+    if (frame.front() == '/') frame.erase(0, 1);
+
+    std::vector<std::string> candidates;
+    const std::string suffix = "_ned";
+    if (m_headingIsNed.load() && frame.size() > suffix.size() &&
+        frame.compare(frame.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        candidates.push_back(frame.substr(0, frame.size() - suffix.size()));
+    }
+    candidates.push_back(frame);
+
+    rclcpp::Time t = stamp;
+    if (t.nanoseconds() == 0) t = rclcpp::Time(0);
+
+    std::string lastError;
+    for (const auto& cand : candidates) {
+        try {
+            const auto tf = m_tfBuffer->lookupTransform(
+                m_odomFrameId, cand, t, rclcpp::Duration(0, 50000000));
+            const Eigen::Quaterniond q(tf.transform.rotation.w, tf.transform.rotation.x,
+                                       tf.transform.rotation.y, tf.transform.rotation.z);
+            if (q.norm() < 1e-6) { lastError = "zero quaternion"; continue; }
+            const Eigen::Matrix3d R = q.normalized().toRotationMatrix();
+            p = Eigen::Vector3d(tf.transform.translation.x, tf.transform.translation.y,
+                                tf.transform.translation.z);
+            yaw = std::atan2(R(1, 0), R(0, 0));
+            used_frame = cand;
+            return true;
+        } catch (const tf2::TransformException& ex) {
+            lastError = ex.what();
+        }
+    }
+
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                         "Georef: no TF %s -> %s (%s). Sample dropped.",
+                         m_odomFrameId.c_str(), frame.c_str(), lastError.c_str());
+    return false;
+}
+
+void TSDFNode::navSatCallback(sensor_msgs::msg::NavSatFix::ConstSharedPtr msg)
+{
+    using sensor_msgs::msg::NavSatFix;
+    using sensor_msgs::msg::NavSatStatus;
+
+    const rclcpp::Time now = this->get_clock()->now();
+    {
+        std::lock_guard<std::mutex> lk(m_geoMutex);
+        const double dt = (now - m_lastFixAccepted).seconds();
+        if (m_lastFixAccepted.nanoseconds() != 0 && dt >= 0.0 && dt < m_geoSamplePeriod) return;
+    }
+
+    if (msg->status.status < NavSatStatus::STATUS_FIX) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                             "Georef: NavSatFix status = NO_FIX on %s. Sample dropped.", m_inNavSatTopic.c_str());
+        return;
+    }
+    if (!std::isfinite(msg->latitude) || !std::isfinite(msg->longitude) ||
+        !std::isfinite(msg->altitude) || !db_tsdf::geo::utmLatValid(msg->latitude)) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                             "Georef: NavSatFix has non-finite values or latitude outside UTM range. Sample dropped.");
+        return;
+    }
+    if (msg->position_covariance_type != NavSatFix::COVARIANCE_TYPE_UNKNOWN && m_geoMaxPosStd > 0.0) {
+        const double var = std::max(msg->position_covariance[0], msg->position_covariance[4]);
+        if (std::isfinite(var) && var > 0.0 && std::sqrt(var) > m_geoMaxPosStd) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                 "Georef: horizontal sigma %.2f m > geo_max_pos_std_m (%.2f). Sample dropped.",
+                                 std::sqrt(var), m_geoMaxPosStd);
+            return;
+        }
+    }
+
+    Eigen::Vector3d p;
+    double yawBody = 0.0;
+    std::string used;
+    if (!lookupBodyInOdom(msg->header.frame_id, msg->header.stamp, p, yawBody, used)) return;
+
+    // TODO(lever-arm): the GQ7 reference point is assumed to coincide with the origin of its TF
+    // frame. If the GNSS position reference is offset from that frame, correct it HERE, e.g.
+    //     p += R_odom_body * gnss_lever_arm_xyz;     // body-frame offset [m]
+    // (R_odom_body is available from the lookupTransform in lookupBodyInOdom()). Sensor-to-LiDAR
+    // offsets do NOT need handling here: the cloud is already expressed in odom.
+
+    FixSample s;
+    s.lat = msg->latitude;
+    s.lon = msg->longitude;
+    s.alt = msg->altitude;   // assumed WGS84 ellipsoid height (verify against the GQ7 LLH field)
+    s.p_odom = p;
+    s.rx = now;
+
+    std::lock_guard<std::mutex> lk(m_geoMutex);
+    m_fixes.push_back(s);
+    while (static_cast<int>(m_fixes.size()) > m_geoAvgSamples) m_fixes.pop_front();
+    m_lastFixAccepted = now;
+}
+
+void TSDFNode::headingCallback(geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg)
+{
+    const rclcpp::Time now = this->get_clock()->now();
+    {
+        std::lock_guard<std::mutex> lk(m_geoMutex);
+        const double dt = (now - m_lastHeadingAccepted).seconds();
+        if (m_lastHeadingAccepted.nanoseconds() != 0 && dt >= 0.0 && dt < m_geoSamplePeriod) return;
+    }
+
+    const auto& o = msg->pose.pose.orientation;
+    if (!std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.z) || !std::isfinite(o.w)) return;
+    const Eigen::Quaterniond qh(o.w, o.x, o.y, o.z);
+    if (qh.norm() < 1e-6) return;
+
+    // Only yaw is populated. Yaw variance is covariance[5][5] (index 35); 0 means "unknown".
+    const double yawVar = msg->pose.covariance[35];
+    if (m_geoMaxHeadingStd > 0.0 && std::isfinite(yawVar) && yawVar > 0.0) {
+        const double sigmaDeg = std::sqrt(yawVar) * db_tsdf::geo::kRad2Deg;
+        if (sigmaDeg > m_geoMaxHeadingStd) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                 "Georef: heading sigma %.2f deg > geo_max_heading_std_deg (%.2f). Sample dropped.",
+                                 sigmaDeg, m_geoMaxHeadingStd);
+            return;
+        }
+    }
+
+    // Body yaw in the driver's world convention.
+    //   ENU: CCW from east.   NED: clockwise from north -> psi_enu = pi/2 - psi_ned.
+    const Eigen::Matrix3d Rh = qh.normalized().toRotationMatrix();
+    const double psi = std::atan2(Rh(1, 0), Rh(0, 0));
+    const double psiEnu = m_headingIsNed.load() ? (db_tsdf::geo::kPi / 2.0 - psi) : psi;
+
+    Eigen::Vector3d p;
+    double yawBodyInOdom = 0.0;
+    std::string used;
+    if (!lookupBodyInOdom(msg->header.frame_id, msg->header.stamp, p, yawBodyInOdom, used)) return;
+
+    HeadingSample h;
+    h.theta_true = db_tsdf::geo::wrapPi(psiEnu - yawBodyInOdom);   // odom +X from TRUE east, CCW
+    h.rx = now;
+
+    std::lock_guard<std::mutex> lk(m_geoMutex);
+    m_headings.push_back(h);
+    while (static_cast<int>(m_headings.size()) > m_geoAvgSamples) m_headings.pop_front();
+    m_lastHeadingAccepted = now;
+}
+
+// Reads `use_enu_frame` from the MicroStrain driver (default node: /microstrain_inertial_driver).
+// Falls back to the heading_frame_convention parameter (default ENU) if it cannot be read.
+void TSDFNode::queryDriverFrameConvention()
+{
+    constexpr int kMaxTries = 30;   // 30 x 2 s = 60 s
+    if (m_driverQueryPending.load()) return;
+
+    if (++m_driverQueryTries > kMaxTries) {
+        RCLCPP_WARN(this->get_logger(),
+                    "Georef: could not read 'use_enu_frame' from '%s'. Assuming heading_frame_convention = %s.",
+                    m_driverNodeName.c_str(), m_headingIsNed.load() ? "NED" : "ENU");
+        m_driverQueryTimer->cancel();
+        return;
+    }
+    if (!m_paramClient->service_is_ready()) {
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
+                             "Georef: waiting for parameter service of '%s'...", m_driverNodeName.c_str());
+        return;
+    }
+
+    m_driverQueryPending.store(true);
+    m_paramClient->get_parameters(
+        {"use_enu_frame"},
+        [this](std::shared_future<std::vector<rclcpp::Parameter>> fut) {
+            m_driverQueryPending.store(false);
+            try {
+                const auto params = fut.get();
+                if (!params.empty() && params[0].get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
+                    const bool enu = params[0].as_bool();
+                    m_headingIsNed.store(!enu);
+                    this->set_parameter(rclcpp::Parameter("heading_frame_convention", enu ? "ENU" : "NED"));
+                    RCLCPP_INFO(this->get_logger(), "Georef: driver '%s' use_enu_frame = %s -> heading convention %s.",
+                                m_driverNodeName.c_str(), enu ? "true" : "false", enu ? "ENU" : "NED");
+                } else {
+                    RCLCPP_WARN(this->get_logger(),
+                                "Georef: 'use_enu_frame' is not set on '%s'. Assuming heading_frame_convention = %s.",
+                                m_driverNodeName.c_str(), m_headingIsNed.load() ? "NED" : "ENU");
+                }
+                m_driverQueryTimer->cancel();
+            } catch (const std::exception& e) {
+                RCLCPP_WARN(this->get_logger(), "Georef: parameter query failed (%s). Will retry.", e.what());
+            }
+        });
+}
+
+// Combines the latest GNSS fixes + heading (or the manual datum) into the UTM position and the
+// grid yaw of the odom origin. Called from the service callback; cheap.
+TSDFNode::GeoAnchor TSDFNode::resolveGeoAnchor()
+{
+    GeoAnchor a;
+    std::vector<FixSample> fixes;
+    std::vector<HeadingSample> heads;
+    {
+        std::lock_guard<std::mutex> lk(m_geoMutex);
+        fixes.assign(m_fixes.begin(), m_fixes.end());
+        heads.assign(m_headings.begin(), m_headings.end());
+    }
+
+    const rclcpp::Time now = this->get_clock()->now();
+    std::string liveReason;
+    if (fixes.empty()) {
+        liveReason = "no valid NavSatFix received on " + m_inNavSatTopic;
+    } else if (heads.empty()) {
+        liveReason = "no valid heading received on " + m_inHeadingTopic;
+    } else if (m_geoMaxAge > 0.0 &&
+               ((now - fixes.back().rx).seconds() > m_geoMaxAge ||
+                (now - heads.back().rx).seconds() > m_geoMaxAge)) {
+        liveReason = "GNSS/heading data older than geo_max_age_s";
+    }
+
+    namespace geo = db_tsdf::geo;
+
+    if (liveReason.empty()) {
+        const FixSample& last = fixes.back();
+        const int zone = geo::utmZoneFromLon(last.lon);
+        const bool north = last.lat >= 0.0;
+        const geo::Utm ref = geo::latLonToUtm(last.lat, last.lon, zone, north);
+
+        double sx = 0.0, sy = 0.0;   // circular mean of the heading samples
+        for (const auto& h : heads) { sx += std::sin(h.theta_true); sy += std::cos(h.theta_true); }
+        const double thetaTrue = std::atan2(sx, sy);
+
+        // True-east yaw -> UTM-grid yaw: the mesh axes are grid east/north, which differ from
+        // true east/north by the meridian convergence at the site.
+        const double yawGrid = geo::wrapPi(thetaTrue + ref.convergence_rad);
+        const double c = std::cos(yawGrid), s = std::sin(yawGrid);
+
+        std::vector<Eigen::Vector3d> origins;
+        origins.reserve(fixes.size());
+        Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+        for (const auto& f : fixes) {
+            const geo::Utm u = geo::latLonToUtm(f.lat, f.lon, zone, north);
+            // GNSS position = origin + Rz(yawGrid) * p_odom  ->  origin = GNSS - Rz * p_odom
+            const Eigen::Vector3d o(u.easting  - (c * f.p_odom.x() - s * f.p_odom.y()),
+                                    u.northing - (s * f.p_odom.x() + c * f.p_odom.y()),
+                                    f.alt      - f.p_odom.z());
+            origins.push_back(o);
+            mean += o;
+        }
+        mean /= static_cast<double>(origins.size());
+        double spread = 0.0;
+        for (const auto& o : origins) spread = std::max(spread, (o - mean).norm());
+
+        a.valid = true;
+        a.source = "live";
+        a.zone = zone;
+        a.north = north;
+        a.originE = mean.x();
+        a.originN = mean.y();
+        a.originAlt = mean.z();
+        a.yawGridRad = yawGrid;
+        a.convergenceDeg = ref.convergence_rad * geo::kRad2Deg;
+        a.spreadM = spread;
+        a.nFix = static_cast<int>(fixes.size());
+        a.nHeading = static_cast<int>(heads.size());
+        return a;
+    }
+
+    if (m_datumEnabled) {
+        if (!geo::utmLatValid(m_datumLat)) {
+            a.reason = liveReason + "; manual datum latitude is outside the UTM range";
+            return a;
+        }
+        const int zone = geo::utmZoneFromLon(m_datumLon);
+        const bool north = m_datumLat >= 0.0;
+        const geo::Utm u = geo::latLonToUtm(m_datumLat, m_datumLon, zone, north);
+        a.valid = true;
+        a.source = "datum";
+        a.zone = zone;
+        a.north = north;
+        a.originE = u.easting;
+        a.originN = u.northing;
+        a.originAlt = m_datumAlt;
+        a.yawGridRad = geo::wrapPi(m_datumYawDeg * geo::kDeg2Rad + u.convergence_rad);
+        a.convergenceDeg = u.convergence_rad * geo::kRad2Deg;
+        return a;
+    }
+
+    a.reason = liveReason + "; manual datum disabled";
+    return a;
+}
+
 // ros2 service call /save_grid_atak_zip std_srvs/srv/Trigger
+//
+// Writes atak_mesh.obj/.mtl and, when a georeference is available, atak_mesh.xyz/.prj, then zips
+// them into atak_mesh.zip. atak_georef_mode:
+//   auto     - georeference if NavSatFix + heading (or the manual datum) are available, else OBJ/MTL only
+//   off      - always OBJ/MTL only
+//   required - fail (no files written) if no georeference is available
 void TSDFNode::saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                                std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
@@ -467,35 +899,109 @@ void TSDFNode::saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Req
     int colorBins = this->get_parameter("color_bins").as_int();
     if (colorBins < 1) colorBins = 1;
 
-    RCLCPP_INFO(this->get_logger(),
-                "Exporting ATAK OBJ package (atak_mesh.obj/.mtl/.zip, scheme=%s, bins=%d, iso=%.3f)...",
-                colorScheme.c_str(), colorBins, iso);
+    bool expected = false;
+    if (!m_atakExportBusy.compare_exchange_strong(expected, true)) {
+        response->success = false;
+        response->message = "An ATAK export is already running.";
+        return;
+    }
 
-    std::thread([this, colorScheme, colorBins, iso]() {
+    GeoAnchor anchor;
+    if (m_geoMode != "off") {
+        anchor = resolveGeoAnchor();
+    } else {
+        anchor.reason = "atak_georef_mode is 'off'";
+    }
+
+    if (m_geoMode == "required" && !anchor.valid) {
+        m_atakExportBusy.store(false);
+        response->success = false;
+        response->message = "ATAK export aborted (atak_georef_mode=required): " + anchor.reason;
+        RCLCPP_ERROR(this->get_logger(), "%s", response->message.c_str());
+        return;
+    }
+
+    std::ostringstream msg;
+    if (anchor.valid) {
+        msg << std::fixed << std::setprecision(1);
+        msg << "ATAK export started: georeferenced (" << anchor.source << ", EPSG:"
+            << db_tsdf::geo::utmEpsg(anchor.zone, anchor.north)
+            << ", UTM " << anchor.zone << (anchor.north ? "N" : "S")
+            << ", grid yaw " << anchor.yawGridRad * db_tsdf::geo::kRad2Deg << " deg)";
+        RCLCPP_INFO(this->get_logger(),
+                    "ATAK georef [%s]: UTM %d%s origin E=%.3f N=%.3f alt=%.3f, grid yaw=%.2f deg "
+                    "(convergence %.3f deg), %d fix / %d heading samples, origin spread %.3f m",
+                    anchor.source.c_str(), anchor.zone, anchor.north ? "N" : "S",
+                    anchor.originE, anchor.originN, anchor.originAlt,
+                    anchor.yawGridRad * db_tsdf::geo::kRad2Deg, anchor.convergenceDeg,
+                    anchor.nFix, anchor.nHeading, anchor.spreadM);
+        if (anchor.spreadM > 2.0) {
+            RCLCPP_WARN(this->get_logger(),
+                        "ATAK georef: origin estimates spread %.2f m across fixes - check odom drift, heading or lever arm.",
+                        anchor.spreadM);
+        }
+    } else {
+        msg << "ATAK export started: NOT georeferenced, OBJ/MTL only (" << anchor.reason << ")";
+        RCLCPP_WARN(this->get_logger(), "ATAK export without georeference: %s", anchor.reason.c_str());
+    }
+
+    RCLCPP_INFO(this->get_logger(),
+                "Exporting ATAK package (atak_mesh.obj/.mtl%s/.zip, scheme=%s, bins=%d, iso=%.3f)...",
+                anchor.valid ? "/.xyz/.prj" : "", colorScheme.c_str(), colorBins, iso);
+
+    std::thread([this, colorScheme, colorBins, iso, anchor]() {
+        struct BusyGuard {
+            std::atomic<bool>& flag;
+            ~BusyGuard() { flag.store(false); }
+        } guard{m_atakExportBusy};
+
         const std::string base = "atak_mesh";
         const std::string objFile = base + ".obj";
         const std::string mtlFile = base + ".mtl";
+        const std::string xyzFile = base + ".xyz";
+        const std::string prjFile = base + ".prj";
         const std::string zipFile = base + ".zip";
 
         try {
-            // Requires a passthrough method in TSDF3D16:
-            // exportMeshOBJ(const std::string&, float, const std::string&, int)
-            m_grid3d.exportMeshOBJ(base, iso, colorScheme, colorBins);
+            // Remove stale outputs: `zip` would otherwise UPDATE an existing archive and keep
+            // old .xyz/.prj entries from a previous (georeferenced) export.
+            std::error_code ec;
+            std::filesystem::remove(zipFile, ec);
+            std::filesystem::remove(xyzFile, ec);
+            std::filesystem::remove(prjFile, ec);
 
-            const std::string zipCmd = "zip -j -q " + zipFile + " " + objFile + " " + mtlFile;
+            ObjGeoTransform xf;
+            xf.enabled = anchor.valid;
+            xf.yaw_rad = anchor.yawGridRad;
+
+            // Vertices are rotated into UTM-grid axes and recentred on their centroid when
+            // georeferenced; `c` is that centroid (rotated frame), added to the .xyz anchor so
+            // that local (0,0,0) in the OBJ maps exactly to the .xyz point.
+            const std::array<double,3> c = m_grid3d.exportMeshOBJ(base, iso, colorScheme, colorBins, xf);
+
+            std::string files = objFile + " " + mtlFile;
+            if (anchor.valid) {
+                db_tsdf::geo::writeXyzFile(xyzFile, anchor.originE + c[0], anchor.originN + c[1],
+                                           anchor.originAlt + c[2]);
+                db_tsdf::geo::writePrjFile(prjFile, anchor.zone, anchor.north);
+                files += " " + xyzFile + " " + prjFile;
+            }
+
+            const std::string zipCmd = "zip -j -q " + zipFile + " " + files;
             int rc = std::system(zipCmd.c_str());
             if (rc != 0) {
                 throw std::runtime_error("zip command failed with exit code " + std::to_string(rc));
             }
 
-            RCLCPP_INFO(this->get_logger(), "ATAK package export finished: %s", zipFile.c_str());
+            RCLCPP_INFO(this->get_logger(), "ATAK package export finished: %s (%s)", zipFile.c_str(),
+                        anchor.valid ? "georeferenced" : "OBJ/MTL only");
         } catch (const std::exception &e) {
             RCLCPP_ERROR(this->get_logger(), "ATAK package export failed: %s", e.what());
         }
     }).detach();
 
     response->success = true;
-    response->message = "ATAK OBJ export started in the background.";
+    response->message = msg.str();
 }
 
 int main(int argc, char **argv)

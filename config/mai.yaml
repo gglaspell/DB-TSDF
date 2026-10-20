@@ -48,3 +48,24 @@ db_tsdf_node:
     # --- ATAK ---------------------------------------
     color_scheme: grayscale
     color_bins: 32
+
+    # --- ATAK georeferencing (optional) --------------------------------------
+    # /save_grid_atak_zip always writes atak_mesh.obj/.mtl. When a georeference is
+    # available it also writes atak_mesh.xyz/.prj (WGS84 UTM) so ATAK places the model.
+    atak_georef_mode: auto                    # auto | off | required (fail if no georeference)
+    in_navsat_topic: '/ekf/llh_position'      # sensor_msgs/NavSatFix (MicroStrain EKF-filtered LLH)
+    in_heading_topic: '/ekf/dual_antenna_heading'  # geometry_msgs/PoseWithCovarianceStamped (yaw only)
+    heading_frame_convention: 'ENU'           # ENU | NED. Overridden by the driver's use_enu_frame if readable
+    driver_node_name: '/microstrain_inertial_driver'  # node queried for use_enu_frame
+    gnss_body_frame_id: ''                    # '' -> use the message header frame_id (default imu_link)
+    geo_max_pos_std_m: 3.0                    # drop fixes with horizontal sigma above this (0 = off)
+    geo_max_heading_std_deg: 5.0              # drop headings with sigma above this (0 = off)
+    geo_max_age_s: 0.0                        # 0 = ignore age (odom is static, samples stay valid)
+    geo_min_sample_period_s: 0.5              # decimate incoming GNSS/heading samples
+    geo_avg_samples: 10                       # samples averaged at export time
+    # Manual fallback for runs without GNSS (e.g. bag playback). Used only if live data is missing.
+    datum_enabled: false
+    datum_lat: 0.0                            # WGS84 latitude of the odom origin [deg]
+    datum_lon: 0.0                            # WGS84 longitude of the odom origin [deg]
+    datum_alt: 0.0                            # ellipsoid height of the odom origin [m]
+    datum_yaw_deg: 0.0                        # heading of odom +X from TRUE east, CCW [deg]

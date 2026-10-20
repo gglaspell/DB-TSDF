@@ -18,6 +18,7 @@ RUN apt update && apt install -y --no-install-recommends \
     build-essential \
     python3-pip \
     wget \
+    zip \
     && rm -rf /var/lib/apt/lists/*
 
 # --- DB-TSDF build/runtime dependencies not included in humble-desktop -----
