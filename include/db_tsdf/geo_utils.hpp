@@ -15,7 +15,8 @@
  *     trailing AXIS["Easting",EAST],AXIS["Northing",NORTH] records, i.e. the
  *     output of pyproj's to_wkt(version="WKT1_GDAL", output_axis_rule=False).
  *   - .xyz : a single line "easting northing altitude" (metres, in the CRS
- *     declared by the .prj), six decimals.
+ *     declared by the .prj), six decimals. DB-TSDF always passes altitude = 0
+ *     because ATAK renders the ground plane at Z = 0.
  *
  * Forward projection uses Kruger's 6th-order series (Karney 2011), accurate
  * to well below 1 mm inside a UTM zone.
@@ -143,7 +144,7 @@ inline std::string utmWktGdal(int zone, bool north)
     return w;
 }
 
-// <stem>.xyz : "easting northing altitude\n"
+// <stem>.xyz : "easting northing altitude\n"  (DB-TSDF callers pass altitude = 0)
 inline void writeXyzFile(const std::string& path, double easting, double northing, double altitude)
 {
     char buf[160];

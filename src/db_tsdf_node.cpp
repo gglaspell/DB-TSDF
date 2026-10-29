@@ -974,15 +974,16 @@ void TSDFNode::saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Req
             xf.enabled = anchor.valid;
             xf.yaw_rad = anchor.yawGridRad;
 
-            // Vertices are rotated into UTM-grid axes and recentred on their centroid when
-            // georeferenced; `c` is that centroid (rotated frame), added to the .xyz anchor so
-            // that local (0,0,0) in the OBJ maps exactly to the .xyz point.
+            // Vertices are rotated into UTM-grid axes and recentred horizontally on their
+            // centroid when georeferenced; `c` is that centroid (rotated frame, c[2] == 0),
+            // added to the .xyz anchor. Vertically the lowest vertex sits at local Z = 0.
             const std::array<double,3> c = m_grid3d.exportMeshOBJ(base, iso, colorScheme, colorBins, xf);
 
             std::string files = objFile + " " + mtlFile;
             if (anchor.valid) {
-                db_tsdf::geo::writeXyzFile(xyzFile, anchor.originE + c[0], anchor.originN + c[1],
-                                           anchor.originAlt + c[2]);
+                // ATAK renders the ground plane at Z = 0, so the .xyz altitude is pinned to zero.
+                // (anchor.originAlt is still logged above for diagnostics.)
+                db_tsdf::geo::writeXyzFile(xyzFile, anchor.originE + c[0], anchor.originN + c[1], 0.0);
                 db_tsdf::geo::writePrjFile(prjFile, anchor.zone, anchor.north);
                 files += " " + xyzFile + " " + prjFile;
             }

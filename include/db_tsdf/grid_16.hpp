@@ -89,9 +89,11 @@ inline std::array<float,3> grid16_apply_colormap(const std::string& scheme, floa
 
 // Optional georeferencing transform applied to the OBJ vertices at export.
 // When enabled, vertices are rotated about +Z by yaw_rad (odom -> UTM grid axes,
-// so +X = grid east, +Y = grid north) and then re-centred on the vertex
-// centroid. The centroid (expressed in the rotated frame) is returned by
-// exportMeshOBJ() so the caller can add it to the .xyz anchor.
+// so +X = grid east, +Y = grid north), re-centred horizontally on the vertex
+// centroid, and shifted vertically so the lowest vertex sits at local Z = 0
+// (ATAK renders ground at Z = 0). The horizontal centroid (expressed in the
+// rotated frame) is returned by exportMeshOBJ() so the caller can add it to
+// the .xyz anchor; the returned Z offset is always 0.
 struct ObjGeoTransform
 {
     bool   enabled{false};
@@ -606,6 +608,8 @@ public:
 
     // Returns the local-origin offset (rotated frame, metres) that was subtracted
     // from the vertices: {0,0,0} when xf.enabled == false (vertices unchanged).
+    // When xf.enabled, X/Y are the horizontal centroid and Z is always 0: the
+    // vertices are shifted by zMin so the lowest surface lies at local Z = 0.
     std::array<double,3> exportMeshOBJ(const std::string& basename,
                        float iso_level,
                        int occ_min_hits,
@@ -706,7 +710,8 @@ public:
         obj << "mtllib " << mtlBaseName << "\n\n";
         obj << std::fixed << std::setprecision(6);
 
-        // Optional georeferencing: rotate odom -> grid axes, recentre on centroid.
+        // Optional georeferencing: rotate odom -> grid axes, recentre X/Y on centroid,
+        // and put the lowest vertex (zMin) at local Z = 0.
         const double cy = std::cos(xf.yaw_rad);
         const double sy = std::sin(xf.yaw_rad);
         std::array<double,3> centroid{0.0, 0.0, 0.0};
@@ -716,12 +721,11 @@ public:
                 points->GetPoint(p, pt);
                 centroid[0] += cy * pt[0] - sy * pt[1];
                 centroid[1] += sy * pt[0] + cy * pt[1];
-                centroid[2] += pt[2];
             }
             const double inv = 1.0 / static_cast<double>(nPts);
             centroid[0] *= inv;
             centroid[1] *= inv;
-            centroid[2] *= inv;
+            centroid[2] = 0.0;  // Z offset is zMin, applied per vertex below; reported offset is 0
         }
 
         for (vtkIdType p = 0; p < nPts; ++p) {
@@ -730,7 +734,7 @@ public:
             if (xf.enabled) {
                 const double x = cy * pt[0] - sy * pt[1] - centroid[0];
                 const double y = sy * pt[0] + cy * pt[1] - centroid[1];
-                const double z = pt[2] - centroid[2];
+                const double z = pt[2] - zMin;
                 obj << "v " << x << " " << y << " " << z << "\n";
             } else {
                 obj << "v " << pt[0] << " " << pt[1] << " " << pt[2] << "\n";

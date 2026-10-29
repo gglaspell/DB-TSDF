@@ -156,7 +156,7 @@ ros2 service call /save_grid_atak_zip std_srvs/srv/Trigger "{}"
 
 ### ATAK export and georeferencing
 
-`/save_grid_atak_zip` writes `atak_mesh.obj` and `atak_mesh.mtl`. If a georeference is available it also writes `atak_mesh.xyz` (`easting northing altitude`) and `atak_mesh.prj` (WKT1 for the WGS84 UTM zone), and zips everything into `atak_mesh.zip`. The same format was verified against ATAK. The service response states whether the zip is georeferenced.
+`/save_grid_atak_zip` writes `atak_mesh.obj` and `atak_mesh.mtl`. If a georeference is available it also writes `atak_mesh.xyz` (`easting northing 0`; the altitude is always written as zero because ATAK renders ground at Z = 0) and `atak_mesh.prj` (WKT1 for the WGS84 UTM zone), and zips everything into `atak_mesh.zip`. The same format was verified against ATAK. The service response states whether the zip is georeferenced.
 
 Georeference inputs (all optional):
 
@@ -171,8 +171,8 @@ Georeference inputs (all optional):
 
 Notes:
 - The heading is read as ENU or NED according to the driver's `use_enu_frame` parameter (queried from `driver_node_name`). If it cannot be read, `heading_frame_convention` is used (default `ENU`).
-- The mesh is rotated into UTM grid axes (true heading corrected by meridian convergence) and recentred on its centroid; the `.xyz` anchor is that centroid in UTM.
-- Altitude is taken as the NavSatFix altitude (assumed WGS84 ellipsoid height); no geoid correction is applied.
+- The mesh is rotated into UTM grid axes (true heading corrected by meridian convergence) and recentred horizontally on its centroid; the `.xyz` anchor is that centroid in UTM (altitude 0). Vertically the lowest mesh point is placed at local Z = 0, so the mesh rests on ATAK's ground plane.
+- The `.xyz` altitude is always written as `0` so the mesh sits on ATAK's ground plane; GNSS/datum altitude is not exported (it is still logged at export time).
 - Known limitation: the GNSS reference point is assumed to coincide with its TF frame (no lever-arm correction). See the `TODO(lever-arm)` comment in `navSatCallback()`.
 - Requires the `zip` command-line tool.
 
