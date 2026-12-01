@@ -37,7 +37,7 @@ From a sourced ROS workspace:
 ```bash
 mkdir -p ~/ros2_ws/src
 cd ~/ros2_ws/src
-git clone --branch cam_wip https://github.com/jcfurey/DB-TSDF.git
+git clone --branch atak https://github.com/gglaspell/DB-TSDF.git
 cd ~/ros2_ws
 rosdep install --from-paths src/DB-TSDF --ignore-src -r -y
 colcon build --packages-select db_tsdf --cmake-args -DCMAKE_BUILD_TYPE=Release
