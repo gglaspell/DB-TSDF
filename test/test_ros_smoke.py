@@ -50,7 +50,8 @@ def cloud(stamp):
 @contextlib.contextmanager
 def process(command, log):
     with log.open('w') as stream:
-        child = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
+        # On Humble and Jazzy, ros2 run expects the mapper to receive SIGINT in the same group.
+        child = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             yield child
         except Exception:
@@ -58,11 +59,11 @@ def process(command, log):
             raise
         finally:
             if child.poll() is None:
-                child.send_signal(signal.SIGINT)
+                os.killpg(child.pid, signal.SIGINT)
                 try:
                     child.wait(timeout=15)
                 except subprocess.TimeoutExpired:
-                    child.kill()
+                    os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
 
 
