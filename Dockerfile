@@ -2,7 +2,7 @@
 #
 # Uses the official OSRF ROS image, which already ships ROS 2 Humble Desktop,
 # its apt repo, and a UTF-8 locale. This file only adds DB-TSDF's extra
-# dependencies, clones the repo, and builds it with colcon.
+# dependencies and builds the checked-out source with colcon.
 
 FROM osrf/ros:humble-desktop
 
@@ -64,9 +64,9 @@ RUN mkdir -p src
 # user that will later call `rosdep install`.
 RUN rosdep update || true
 
-# --- Clone and build DB-TSDF ------------------------------------------------
-RUN git clone -b atak https://github.com/gglaspell/DB-TSDF.git src/db_tsdf && \
-    /bin/bash -c "source /opt/ros/humble/setup.bash && \
+# --- Build this checkout, including its configured survey export ------------
+COPY --chown=${USERNAME}:${USERNAME} . src/db_tsdf/
+RUN /bin/bash -c "source /opt/ros/humble/setup.bash && \
         rosdep install --from-paths src --ignore-src -r -y && \
         colcon build"
 

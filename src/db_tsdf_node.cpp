@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -160,10 +162,12 @@ public:
         // Subscriptions
         auto qos_keepall_reliable = rclcpp::QoS(rclcpp::KeepAll()).reliable().durability_volatile();
 
+        rclcpp::SubscriptionOptions cloudOptions;
+        cloudOptions.qos_overriding_options = rclcpp::QosOverridingOptions::with_default_policies();
         m_pcSub = this->create_subscription<sensor_msgs::msg::PointCloud2>(
             m_inCloudTopic,
             qos_keepall_reliable,
-            std::bind(&TSDFNode::pointcloudCallback, this, std::placeholders::_1));
+            std::bind(&TSDFNode::pointcloudCallback, this, std::placeholders::_1), cloudOptions);
 
         if (m_useTf && m_useTfTopic) {
             RCLCPP_INFO(this->get_logger(), "Using Legacy TF Mode: subscribing to '%s'", m_inTfTopic.c_str());
@@ -189,6 +193,13 @@ public:
 
         save_service_atak_ = this->create_service<std_srvs::srv::Trigger>("/save_grid_atak_zip",
             std::bind(&TSDFNode::saveGridAtakZip, this, std::placeholders::_1, std::placeholders::_2));
+
+        m_productsDir = this->declare_parameter<std::string>("atak_products_dir", "");
+        if (!m_productsDir.empty()) {
+            std::filesystem::create_directories(m_productsDir);
+            save_service_catalog_ = this->create_service<std_srvs::srv::Trigger>("/db_tsdf/export_survey_mesh",
+                std::bind(&TSDFNode::saveGridAtakZip, this, std::placeholders::_1, std::placeholders::_2));
+        }
 
         // ATAK georeferencing inputs
         if (m_geoMode != "off") {
@@ -341,7 +352,11 @@ private:
     std::atomic<bool> m_driverQueryPending{false};
     int m_driverQueryTries{0};
 
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_catalog_;
+    std::filesystem::path m_productsDir;
+    std::mutex m_gridMutex;
     std::atomic<bool> m_atakExportBusy{false};
+    std::jthread m_atakExportThread;
 
     static std::string normalizeGeorefMode(std::string mode)
     {
@@ -468,7 +483,10 @@ void TSDFNode::pointcloudCallback(const sensor_msgs::msg::PointCloud2::ConstShar
 
     std::vector<pcl::PointXYZ> pts_global(pcl_out.points.begin(), pcl_out.points.end());
     Eigen::Vector3f sensor_position = T.block<3,1>(0,3);
-    m_grid3d.loadCloud(pts_global, sensor_position);
+    {
+        std::lock_guard<std::mutex> lock(m_gridMutex);
+        m_grid3d.loadCloud(pts_global, sensor_position);
+    }
 
     sensor_msgs::msg::PointCloud2 cloud_corrected;
     pcl::toROSMsg(pcl_out, cloud_corrected);
@@ -949,7 +967,13 @@ void TSDFNode::saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Req
                 "Exporting ATAK package (atak_mesh.obj/.mtl%s/.zip, scheme=%s, bins=%d, iso=%.3f)...",
                 anchor.valid ? "/.xyz/.prj" : "", colorScheme.c_str(), colorBins, iso);
 
-    std::thread([this, colorScheme, colorBins, iso, anchor]() {
+    std::string productName;
+    if (!m_productsDir.empty()) {
+        productName = "db-tsdf-" + boost::uuids::to_string(boost::uuids::random_generator()()) + ".zip";
+        msg << ". Survey product: " << productName;
+    }
+
+    m_atakExportThread = std::jthread([this, colorScheme, colorBins, iso, anchor, productName]() {
         struct BusyGuard {
             std::atomic<bool>& flag;
             ~BusyGuard() { flag.store(false); }
@@ -977,7 +1001,11 @@ void TSDFNode::saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Req
             // Vertices are rotated into UTM-grid axes and recentred horizontally on their
             // centroid when georeferenced; `c` is that centroid (rotated frame, c[2] == 0),
             // added to the .xyz anchor. Vertically the lowest vertex sits at local Z = 0.
-            const std::array<double,3> c = m_grid3d.exportMeshOBJ(base, iso, colorScheme, colorBins, xf);
+            std::array<double,3> c;
+            {
+                std::lock_guard<std::mutex> lock(m_gridMutex);
+                c = m_grid3d.exportMeshOBJ(base, iso, colorScheme, colorBins, xf);
+            }
 
             std::string files = objFile + " " + mtlFile;
             if (anchor.valid) {
@@ -994,12 +1022,23 @@ void TSDFNode::saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Req
                 throw std::runtime_error("zip command failed with exit code " + std::to_string(rc));
             }
 
+            if (!productName.empty()) {
+                const auto staging = m_productsDir / ("." + productName + ".part");
+                try {
+                    std::filesystem::copy_file(zipFile, staging);
+                    std::filesystem::rename(staging, m_productsDir / productName);
+                } catch (...) {
+                    std::filesystem::remove(staging, ec);
+                    throw;
+                }
+            }
+
             RCLCPP_INFO(this->get_logger(), "ATAK package export finished: %s (%s)", zipFile.c_str(),
                         anchor.valid ? "georeferenced" : "OBJ/MTL only");
         } catch (const std::exception &e) {
             RCLCPP_ERROR(this->get_logger(), "ATAK package export failed: %s", e.what());
         }
-    }).detach();
+    });
 
     response->success = true;
     response->message = msg.str();

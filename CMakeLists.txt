@@ -5,7 +5,7 @@ cmake_policy(SET CMP0074 NEW)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS  OFF) 
-add_compile_options(-O3 -march=native -mtune=native -mavx -mavx2 -mfma -fopenmp-simd)
+add_compile_options(-O3 -fopenmp-simd)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare)
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
@@ -40,16 +40,14 @@ find_package(VTK REQUIRED COMPONENTS
 
 add_executable(db_tsdf_node  src/db_tsdf_node.cpp)
 
-ament_target_dependencies(db_tsdf_node
-  rclcpp
-  tf2            tf2_ros
-  tf2_geometry_msgs
-  sensor_msgs
-  geometry_msgs
-  pcl_ros        pcl_conversions
-  std_srvs
-  Boost
-)
+if(COMMAND ament_target_dependencies)
+  ament_target_dependencies(db_tsdf_node
+    rclcpp tf2 tf2_ros tf2_geometry_msgs sensor_msgs geometry_msgs pcl_ros pcl_conversions std_srvs Boost)
+else()
+  target_link_libraries(db_tsdf_node
+    rclcpp::rclcpp tf2_ros::tf2_ros pcl_conversions::pcl_conversions
+    ${sensor_msgs_TARGETS} ${geometry_msgs_TARGETS} ${std_srvs_TARGETS})
+endif()
 
 target_link_libraries(db_tsdf_node
   ${PCL_LIBRARIES}

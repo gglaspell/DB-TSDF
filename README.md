@@ -36,11 +36,11 @@ Before you begin, make sure you have ROS 2 Humble and Ubuntu 22.04 (or higher) i
 
 ### Option A — Docker (recommended)
 The `Dockerfile` is self-contained: it installs ROS 2 Humble and every
-dependency, clones the repo and builds it with `colcon`. Fastest way to a clean,
+dependency and builds the checked-out source with `colcon`. Fastest way to a clean,
 reproducible setup.
 
    ```bash
-   git clone https://github.com/robotics-upo/DB-TSDF.git
+   git clone -b atak https://github.com/gglaspell/DB-TSDF.git
    cd DB-TSDF
    docker build -t db_tsdf_ros2:humble \
      --build-arg USER_UID=$(id -u) \
@@ -62,7 +62,7 @@ Clone into the `src` folder of a ROS 2 workspace and build with `colcon`:
    ```bash
    mkdir -p ~/ros2_ws/src
    cd ~/ros2_ws/src
-   git clone https://github.com/robotics-upo/DB-TSDF.git
+   git clone -b atak https://github.com/gglaspell/DB-TSDF.git
    cd ~/ros2_ws
    rosdep install --from-paths src --ignore-src -r -y
    colcon build
@@ -175,6 +175,23 @@ Notes:
 - The `.xyz` altitude is always written as `0` so the mesh sits on ATAK's ground plane; GNSS/datum altitude is not exported (it is still logged at export time).
 - Known limitation: the GNSS reference point is assumed to coincide with its TF frame (no lever-arm correction). See the `TODO(lever-arm)` comment in `navSatCallback()`.
 - Requires the `zip` command-line tool.
+
+### Publish survey meshes to a shared directory
+
+Set `atak_products_dir` to the directory where consumers read completed mesh
+archives. Give the mapper write access to that directory and run it from a
+separate writable directory for its local export files. With this parameter
+set, either `/save_grid_atak_zip` or `/db_tsdf/export_survey_mesh` publishes a
+uniquely named ZIP when the export finishes.
+
+To request an export from a client in the same ROS domain, run
+
+```bash
+ros2 service call /db_tsdf/export_survey_mesh std_srvs/srv/Trigger "{}"
+```
+
+The acknowledgement names the ZIP to look for in `atak_products_dir`. Set
+`atak_georef_mode` to `required` when the archive must include placement data.
 
  
 
