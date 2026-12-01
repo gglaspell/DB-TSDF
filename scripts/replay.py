@@ -8,9 +8,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+from uuid import uuid4
 
 import rclpy
 from rclpy.utilities import remove_ros_args
+from rosbag2_interfaces.srv import Resume
 from std_srvs.srv import Trigger
 import yaml
 
@@ -58,8 +60,27 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix='db-tsdf-replay-') as directory:
             qos = Path(directory) / 'qos.yaml'
             qos.write_text(yaml.safe_dump({topic: {'reliability': 'reliable', 'history': 'keep_last', 'depth': 1000}}))
-            player = subprocess.Popen(['ros2', 'bag', 'play', str(args.bag), '--clock', '--delay', '1',
-                                       '--rate', str(args.rate), '--qos-profile-overrides-path', str(qos)])
+            player_name = 'db_tsdf_player_' + uuid4().hex
+            resume = node.create_client(Resume, f'/{player_name}/resume')
+            player = subprocess.Popen([
+                'ros2', 'bag', 'play', str(args.bag), '--clock', '--start-paused',
+                '--rate', str(args.rate), '--qos-profile-overrides-path', str(qos),
+                '--wait-for-all-acked', str(max(1, math.ceil(min(args.timeout, 30) * 1000))),
+                '--remap', '__node:=' + player_name,
+            ])
+            # A short bag can finish before DDS discovers the mapper's cloud subscription.
+            deadline = time.monotonic() + args.timeout
+            while not (resume.service_is_ready() and
+                       call('get_status')['cloud_publishers'] > before['cloud_publishers']):
+                if player.poll() is not None:
+                    raise RuntimeError(f'Bag player exited before playback (code {player.returncode})')
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'Bag player and mapper did not connect on {topic} before timeout')
+                rclpy.spin_once(node, timeout_sec=0.1)
+            future = resume.call_async(Resume.Request())
+            rclpy.spin_until_future_complete(node, future, timeout_sec=args.timeout)
+            if not future.done() or future.result() is None:
+                raise RuntimeError('Bag player did not acknowledge the resume request')
             while player.poll() is None:
                 rclpy.spin_once(node, timeout_sec=0.2)
             if player.returncode:

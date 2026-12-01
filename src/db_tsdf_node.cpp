@@ -599,6 +599,7 @@ private:
             {"source_sha256",DB_TSDF_SOURCE_SHA256},{"git_revision",DB_TSDF_GIT_REVISION},
             {"compiler",__VERSION__},{"build_type",DB_TSDF_BUILD_TYPE},{"build",db_tsdf::buildInfo()},
             {"fixed_frame",m_fixedFrameId},{"input_topic",m_pcSub->get_topic_name()},{"map_epoch",m_epoch},
+            {"cloud_publishers",m_pcSub->get_publisher_count()},
             {"parameters",parameters},{"num_threads",m_grid3d.threadCount()},
             {"received_frames",m_received.load()},{"integrated_frames",m_integrated},
             {"tf_failures",m_tfFailures.load()},{"invalid_clouds",m_invalidClouds.load()},
