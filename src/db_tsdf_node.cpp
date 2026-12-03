@@ -44,6 +44,7 @@
 #include <db_tsdf/tsdf3d_16.hpp>
 #include <db_tsdf/grid_16.hpp>
 #include <db_tsdf/geo_utils.hpp>
+#include <db_tsdf/tiles_export.hpp>
 
 class TSDFNode : public rclcpp::Node
 {
@@ -97,6 +98,16 @@ public:
         m_datumAlt          = this->declare_parameter<double>("datum_alt", 0.0);
         m_datumYawDeg       = this->declare_parameter<double>("datum_yaw_deg", 0.0);
 
+        // ATAK 3D Tiles export (/save_grid_atak_tiles)
+        m_tilesAltitudeMode = normalizeTilesAltitudeMode(this->declare_parameter<std::string>("atak_tiles_altitude_mode", "ground"));
+        m_tilesLodMultipliers = this->declare_parameter<std::string>("atak_tiles_lod_multipliers", "4,2,1");
+        m_tilesMaxTris      = std::max<int>(1000, this->declare_parameter<int>("atak_tiles_max_tris", 200000));
+        m_tilesErrorScale   = this->declare_parameter<double>("atak_tiles_error_scale", 1.0);
+        if (!(m_tilesErrorScale > 0.0)) {
+            RCLCPP_WARN(this->get_logger(), "atak_tiles_error_scale must be > 0. Using 1.0.");
+            m_tilesErrorScale = 1.0;
+        }
+
         {
             std::string conv = this->declare_parameter<std::string>("heading_frame_convention", "ENU");
             std::transform(conv.begin(), conv.end(), conv.begin(),
@@ -141,6 +152,8 @@ public:
         RCLCPP_INFO(this->get_logger(), "    Color Scheme:   %s", m_colorScheme.c_str());
         RCLCPP_INFO(this->get_logger(), "    Color Bins:     %d", m_colorBins);
         RCLCPP_INFO(this->get_logger(), "    Georef Mode:    %s", m_geoMode.c_str());
+        RCLCPP_INFO(this->get_logger(), "    Tiles:          altitude=%s, LOD multipliers=%s, max %d tris/tile",
+                    m_tilesAltitudeMode.c_str(), m_tilesLodMultipliers.c_str(), m_tilesMaxTris);
         if (m_geoMode != "off") {
             RCLCPP_INFO(this->get_logger(), "    NavSatFix:      %s", m_inNavSatTopic.c_str());
             RCLCPP_INFO(this->get_logger(), "    Heading:        %s (%s, until driver is queried)",
@@ -189,6 +202,9 @@ public:
 
         save_service_atak_ = this->create_service<std_srvs::srv::Trigger>("/save_grid_atak_zip",
             std::bind(&TSDFNode::saveGridAtakZip, this, std::placeholders::_1, std::placeholders::_2));
+
+        save_service_atak_tiles_ = this->create_service<std_srvs::srv::Trigger>("/save_grid_atak_tiles",
+            std::bind(&TSDFNode::saveGridAtakTiles, this, std::placeholders::_1, std::placeholders::_2));
 
         // ATAK georeferencing inputs
         if (m_geoMode != "off") {
@@ -288,6 +304,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_csv_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_mesh_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_atak_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_atak_tiles_;
 
     // TF management
     std::shared_ptr<tf2_ros::Buffer> m_tfBuffer;
@@ -343,6 +360,20 @@ private:
 
     std::atomic<bool> m_atakExportBusy{false};
 
+    // ATAK 3D Tiles export
+    std::string m_tilesAltitudeMode{"ground"};       // ground | ellipsoid
+    std::string m_tilesLodMultipliers{"4,2,1"};      // voxel multipliers, coarse -> fine
+    int         m_tilesMaxTris{200000};
+    double      m_tilesErrorScale{1.0};
+
+    static std::string normalizeTilesAltitudeMode(std::string mode)
+    {
+        std::transform(mode.begin(), mode.end(), mode.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (mode == "ground" || mode == "ellipsoid") return mode;
+        return "ground";
+    }
+
     static std::string normalizeGeorefMode(std::string mode)
     {
         std::transform(mode.begin(), mode.end(), mode.begin(),
@@ -373,6 +404,8 @@ private:
                       std::shared_ptr<std_srvs::srv::Trigger::Response> response);
     void saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                          std::shared_ptr<std_srvs::srv::Trigger::Response> response);
+    void saveGridAtakTiles(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
+                           std::shared_ptr<std_srvs::srv::Trigger::Response> response);
 };
 
 void TSDFNode::pointcloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud)
@@ -1003,6 +1036,106 @@ void TSDFNode::saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Req
 
     response->success = true;
     response->message = msg.str();
+}
+
+// ros2 service call /save_grid_atak_tiles std_srvs/srv/Trigger
+//
+// Writes ./atak_tiles/tileset.json + ./atak_tiles/tiles/*.glb: ONE 3D Tiles tileset (GLB content, untextured
+// mesh) whose coarsest LOD is the root and whose finer LODs (atak_tiles_lod_multipliers, default 4,2,1) are
+// its children (REPLACE refinement), so ATAK refines as the camera approaches. Large meshes are split into
+// spatial cells of at most atak_tiles_max_tris triangles.
+//
+// Unlike /save_grid_atak_zip this service REQUIRES a georeference in EVERY atak_georef_mode (including
+// auto and off): a tileset without a position is meaningless, so it fails instead of writing one.
+//   atak_tiles_altitude_mode = ground    - lowest vertex at ellipsoid height 0 (matches the zip export)
+//                              ellipsoid - ellipsoid height = geo-anchor altitude + odom z
+void TSDFNode::saveGridAtakTiles(const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                                 std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+{
+    constexpr float iso = 0.0f;
+    const std::string outDir = "atak_tiles";
+
+    std::string lodErr;
+    const std::vector<double> lodMultipliers = db_tsdf::tiles::parseLodMultipliers(m_tilesLodMultipliers, lodErr);
+    if (!lodErr.empty()) {
+        response->success = false;
+        response->message = "ATAK tiles export aborted: " + lodErr;
+        RCLCPP_ERROR(this->get_logger(), "%s", response->message.c_str());
+        return;
+    }
+
+    bool expected = false;
+    if (!m_atakExportBusy.compare_exchange_strong(expected, true)) {
+        response->success = false;
+        response->message = "An ATAK export is already running.";
+        return;
+    }
+
+    GeoAnchor anchor;
+    if (m_geoMode != "off") {
+        anchor = resolveGeoAnchor();
+    } else {
+        anchor.reason = "atak_georef_mode is 'off'";
+    }
+
+    if (!anchor.valid) {
+        m_atakExportBusy.store(false);
+        response->success = false;
+        response->message = "ATAK tiles export aborted (a georeference is required): " + anchor.reason;
+        RCLCPP_ERROR(this->get_logger(), "%s", response->message.c_str());
+        return;
+    }
+
+    db_tsdf::tiles::AtakTilesGeo tilesGeo;
+    tilesGeo.yawGridRad     = anchor.yawGridRad;
+    tilesGeo.convergenceRad = anchor.convergenceDeg * db_tsdf::geo::kDeg2Rad;
+    tilesGeo.originE        = anchor.originE;
+    tilesGeo.originN        = anchor.originN;
+    tilesGeo.originAlt      = anchor.originAlt;
+    tilesGeo.zone           = anchor.zone;
+    tilesGeo.north          = anchor.north;
+
+    db_tsdf::tiles::AtakTilesParams tilesParams;
+    tilesParams.lodMultipliers = lodMultipliers;
+    tilesParams.baseRes        = m_tdfGridRes;
+    tilesParams.maxTrisPerTile = static_cast<size_t>(m_tilesMaxTris);
+    tilesParams.errorScale     = m_tilesErrorScale;
+    tilesParams.groundMode     = (m_tilesAltitudeMode == "ground");
+
+    RCLCPP_INFO(this->get_logger(),
+                "ATAK tiles georef [%s]: UTM %d%s origin E=%.3f N=%.3f alt=%.3f, grid yaw=%.2f deg (convergence %.3f deg), "
+                "altitude mode=%s, LODs=%s, max %d tris/tile",
+                anchor.source.c_str(), anchor.zone, anchor.north ? "N" : "S",
+                anchor.originE, anchor.originN, anchor.originAlt,
+                anchor.yawGridRad * db_tsdf::geo::kRad2Deg, anchor.convergenceDeg,
+                m_tilesAltitudeMode.c_str(), m_tilesLodMultipliers.c_str(), m_tilesMaxTris);
+    if (anchor.spreadM > 2.0) {
+        RCLCPP_WARN(this->get_logger(),
+                    "ATAK tiles georef: origin estimates spread %.2f m across fixes - check odom drift, heading or lever arm.",
+                    anchor.spreadM);
+    }
+
+    std::thread([this, tilesGeo, tilesParams, outDir, iso]() {
+        struct BusyGuard {
+            std::atomic<bool>& flag;
+            ~BusyGuard() { flag.store(false); }
+        } guard{m_atakExportBusy};
+
+        try {
+            auto mesh = m_grid3d.buildSurfaceMesh(iso);
+            const auto st = db_tsdf::tiles::exportAtakTiles(mesh.GetPointer(), tilesGeo, tilesParams, outDir);
+            RCLCPP_INFO(this->get_logger(),
+                        "ATAK tiles export finished: %s/tileset.json (%zu LOD levels, %zu cells, %zu tiles, %zu finest triangles, "
+                        "origin lat=%.7f lon=%.7f h=%.2f m)",
+                        st.directory.c_str(), st.levels, st.cells, st.tiles, st.finestTriangles,
+                        st.originLat, st.originLon, st.originHeight);
+        } catch (const std::exception &e) {
+            RCLCPP_ERROR(this->get_logger(), "ATAK tiles export failed: %s", e.what());
+        }
+    }).detach();
+
+    response->success = true;
+    response->message = "ATAK tiles export started in the background (" + outDir + "/tileset.json).";
 }
 
 int main(int argc, char **argv)

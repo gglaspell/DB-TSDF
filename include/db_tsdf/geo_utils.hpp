@@ -23,6 +23,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -119,6 +120,81 @@ inline Utm latLonToUtm(double lat_deg, double lon_deg, int zone, bool north)
     // Spherical-form convergence; error is far below 1e-4 deg inside a zone.
     out.convergence_rad = std::atan(std::tan(lamW) * std::sin(phi));
     return out;
+}
+
+struct LatLon {
+    double lat_deg{0.0};
+    double lon_deg{0.0};
+};
+
+// Inverse of latLonToUtm (Krueger series, Karney 2011): UTM easting/northing -> WGS84 lat/lon.
+inline LatLon utmToLatLon(double easting, double northing, int zone, bool north)
+{
+    constexpr double a  = 6378137.0;
+    constexpr double f  = 1.0 / 298.257223563;
+    constexpr double k0 = 0.9996;
+    const double n  = f / (2.0 - f);
+    const double n2 = n * n, n3 = n2 * n, n4 = n3 * n, n5 = n4 * n, n6 = n5 * n;
+    const double e  = std::sqrt(f * (2.0 - f));
+    const double e2m = 1.0 - e * e;
+
+    const double A = a / (1.0 + n) * (1.0 + n2 / 4.0 + n4 / 64.0 + n6 / 256.0);
+    const double beta[6] = {
+        n / 2.0 - 2.0 * n2 / 3.0 + 37.0 * n3 / 96.0 - n4 / 360.0 - 81.0 * n5 / 512.0 + 96199.0 * n6 / 604800.0,
+        n2 / 48.0 + n3 / 15.0 - 437.0 * n4 / 1440.0 + 46.0 * n5 / 105.0 - 1118711.0 * n6 / 3870720.0,
+        17.0 * n3 / 480.0 - 37.0 * n4 / 840.0 - 209.0 * n5 / 4480.0 + 5569.0 * n6 / 90720.0,
+        4397.0 * n4 / 161280.0 - 11.0 * n5 / 504.0 - 830251.0 * n6 / 7257600.0,
+        4583.0 * n5 / 161280.0 - 108847.0 * n6 / 3991680.0,
+        20648693.0 * n6 / 638668800.0};
+
+    const double xi  = (northing - (north ? 0.0 : 10000000.0)) / (k0 * A);
+    const double eta = (easting - 500000.0) / (k0 * A);
+
+    double xiP = xi, etaP = eta;
+    for (int j = 1; j <= 6; ++j) {
+        xiP  -= beta[j - 1] * std::sin(2.0 * j * xi) * std::cosh(2.0 * j * eta);
+        etaP -= beta[j - 1] * std::cos(2.0 * j * xi) * std::sinh(2.0 * j * eta);
+    }
+
+    const double chi  = std::asin(std::sin(xiP) / std::cosh(etaP));
+    const double tauP = std::tan(chi);
+    double tau = tauP;
+    for (int it = 0; it < 6; ++it) {
+        const double sigma = std::sinh(e * std::atanh(e * tau / std::sqrt(1.0 + tau * tau)));
+        const double tauPi = tau * std::sqrt(1.0 + sigma * sigma) - sigma * std::sqrt(1.0 + tau * tau);
+        tau += (tauP - tauPi) / std::sqrt(1.0 + tauPi * tauPi) *
+               (1.0 + e2m * tau * tau) / (e2m * std::sqrt(1.0 + tau * tau));
+    }
+
+    LatLon out;
+    out.lat_deg = std::atan(tau) * kRad2Deg;
+    out.lon_deg = utmCentralMeridianDeg(zone) + std::atan2(std::sinh(etaP), std::cos(xiP)) * kRad2Deg;
+    return out;
+}
+
+// WGS84 geodetic (deg, deg, ellipsoid height m) -> ECEF [m].
+inline std::array<double, 3> geodeticToEcef(double lat_deg, double lon_deg, double h)
+{
+    constexpr double a  = 6378137.0;
+    constexpr double f  = 1.0 / 298.257223563;
+    constexpr double e2 = f * (2.0 - f);
+    const double phi = lat_deg * kDeg2Rad, lam = lon_deg * kDeg2Rad;
+    const double sp = std::sin(phi), cp = std::cos(phi);
+    const double N  = a / std::sqrt(1.0 - e2 * sp * sp);
+    return {(N + h) * cp * std::cos(lam), (N + h) * cp * std::sin(lam), (N * (1.0 - e2) + h) * sp};
+}
+
+// 4x4 COLUMN-MAJOR matrix (3D Tiles `transform` layout) mapping a local East-North-Up frame
+// centred at (lat, lon, h) into ECEF: columns = east, north, up, origin.
+inline std::array<double, 16> enuToEcefMatrix(double lat_deg, double lon_deg, double h)
+{
+    const double phi = lat_deg * kDeg2Rad, lam = lon_deg * kDeg2Rad;
+    const double sp = std::sin(phi), cp = std::cos(phi), sl = std::sin(lam), cl = std::cos(lam);
+    const std::array<double, 3> o = geodeticToEcef(lat_deg, lon_deg, h);
+    return {-sl,      cl,      0.0, 0.0,
+            -sp * cl, -sp * sl, cp, 0.0,
+            cp * cl,  cp * sl,  sp, 0.0,
+            o[0],     o[1],     o[2], 1.0};
 }
 
 // WKT1_GDAL for "WGS 84 / UTM zone <zone><N|S>", no trailing AXIS records.
