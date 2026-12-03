@@ -127,7 +127,8 @@ inline std::string utmWktGdal(int zone, bool north)
     const std::string hemi = north ? "N" : "S";
     const int cm = static_cast<int>(std::lround(utmCentralMeridianDeg(zone)));
     std::string w;
-    w += "PROJCS[\"WGS 84 / UTM zone " + std::to_string(zone) + hemi + "\",";
+    // Preserve the display name's capitalization for case-sensitive importers.
+    w += "PROJCS[\"WGS 84 / UTM Zone " + std::to_string(zone) + hemi + "\",";
     w += "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,"
          "AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],"
          "PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],"

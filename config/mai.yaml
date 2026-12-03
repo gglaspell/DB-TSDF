@@ -14,6 +14,12 @@ db_tsdf_node:
     use_tf:          True                     # Whether to use TF transformations
     verbose_init:    False                    # True: full parameter dump + kernel preview at startup
 
+    # Worker count 0 follows OMP_NUM_THREADS / OpenMP's CPU default.
+    num_threads:    0
+    capacity_policy: stop                    # Keep existing blocks when full
+    mesh_mode:      occupancy               # distance is available for evaluation
+    fixed_frame_id: 'world'
+
     # --- TF source -----------------------------------------------------------
     # use_tf_topic: true  -> Legacy mode, subscribes to 'in_tf_topic'
     #               false -> Generic mode, uses the global TF2 buffer (/tf)
@@ -28,7 +34,7 @@ db_tsdf_node:
     # --- TSDF volume ----------------------------------------------------------
     # World-frame extent and resolution of the mapped region
     tdf_grid_res:        0.05                # Voxel size (m)
-    tdf_max_cells:       50000.0             # Max. allocated submap cells
+    tdf_max_cells:       50000             # Max. allocated submap cells
 
     tdfGridSizeX_low:   -100.0                # X-axis lower bound (m)
     tdfGridSizeX_high:   100.0                # X-axis upper bound (m)
@@ -45,7 +51,7 @@ db_tsdf_node:
     shadow_radius:  5                         # Shadow-casting radius (in voxels)
     distance_mode:  "L2"                      # Distance metric used for the bitmask ranks: "L1" or "L2"
 
-    # --- ATAK ---------------------------------------
+    # --- ATAK / Geo-referencing ---------------------------------------
     color_scheme: grayscale
     color_bins: 32
 
@@ -69,3 +75,4 @@ db_tsdf_node:
     datum_lon: 0.0                            # WGS84 longitude of the odom origin [deg]
     datum_alt: 0.0                            # ellipsoid height of the odom origin [m]
     datum_yaw_deg: 0.0                        # heading of odom +X from TRUE east, CCW [deg]
+    # in_gps_topic: "/gps/fix"   # NavSatFix topic for ATAK-ROS2 integration (default: /gps/fix)
